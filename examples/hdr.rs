@@ -18,7 +18,7 @@ const WIDTH: u32 = 768;
 const HEIGHT: u32 = 768;
 
 fn main() {
-    let export_plugin = ImageExportPlugin::default();
+    let export_plugin = ImageExportPlugin::run();
     let export_threads = export_plugin.threads.clone();
 
     App::new()

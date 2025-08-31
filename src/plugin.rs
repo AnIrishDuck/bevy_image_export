@@ -1,4 +1,7 @@
-use crate::node::{ImageExportLabel, ImageExportNode};
+use crate::{
+    mpmc,
+    node::{ImageExportLabel, ImageExportNode},
+};
 use bevy::{
     ecs::{
         query::QueryItem,
@@ -25,9 +28,12 @@ use image::{
     error::UnsupportedErrorKind, EncodableLayout, ImageBuffer, ImageError, Pixel,
     PixelWithColorType, Rgba,
 };
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc,
+use std::{
+    collections::VecDeque,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Arc,
+    },
 };
 use wgpu::Maintain;
 
@@ -143,6 +149,9 @@ fn setup_exporters(
     }
 }
 
+#[derive(Clone, Debug, Event)]
+pub struct BeginFrameExport(pub u64);
+
 #[derive(Bundle, Default)]
 pub struct ImageExportBundle {
     pub source: Handle<ImageExportSource>,
@@ -150,11 +159,128 @@ pub struct ImageExportBundle {
 }
 
 #[derive(Default, Clone, Resource)]
+pub struct ExportTask {
+    image_bytes: Vec<u8>,
+    settings: ImageExportSettings,
+    frame_id: u64,
+    bytes_per_row: usize,
+    padded_bytes_per_row: usize,
+    source_size: Extent3d,
+}
+
+#[derive(Clone, Resource)]
 pub struct ExportThreads {
     pub count: Arc<AtomicUsize>,
+    pub tx_task: mpsc::Sender<ExportTask>,
+    pub tx_save: mpsc::Sender<()>,
+    pub rx_frames: mpmc::Receiver<Vec<String>>,
 }
 
 impl ExportThreads {
+    pub fn run() -> Self {
+        let (tx_task, rx_task) = mpsc::channel();
+        let (tx_save, rx_save) = mpsc::channel();
+        let (tx_frames, rx_frames) = mpmc::unbounded();
+
+        std::thread::spawn(move || {
+            let mut buffer = VecDeque::new();
+            while let Ok(task) = rx_task.recv() {
+                buffer.push_back(task);
+                if buffer.len() > 15 * 30 {
+                    buffer.pop_front();
+                }
+
+                if rx_save.try_recv().is_ok() {
+                    info!("begin saving clip");
+
+                    let mut frame_list = vec![];
+                    for task in &buffer {
+                        let ExportTask {
+                            image_bytes,
+                            settings,
+                            frame_id,
+                            bytes_per_row,
+                            padded_bytes_per_row,
+                            source_size,
+                        } = task;
+
+                        let mut image_bytes = image_bytes.clone();
+
+                        if bytes_per_row != padded_bytes_per_row {
+                            let mut unpadded_bytes = Vec::<u8>::with_capacity(
+                                source_size.height as usize * bytes_per_row,
+                            );
+
+                            for padded_row in image_bytes.chunks(*padded_bytes_per_row) {
+                                unpadded_bytes.extend_from_slice(&padded_row[..*bytes_per_row]);
+                            }
+
+                            image_bytes = unpadded_bytes;
+                        }
+
+                        let path = format!(
+                            "{}/{:05}.{}",
+                            settings.output_dir, frame_id, settings.extension
+                        );
+                        frame_list.push(path.clone());
+
+                        std::fs::create_dir_all(&settings.output_dir)
+                            .expect("Output path could not be created");
+
+                        fn save_buffer<P: Pixel + PixelWithColorType>(
+                            image_bytes: &[P::Subpixel],
+                            source_size: &Extent3d,
+                            path: &str,
+                        ) where
+                            P::Subpixel: AnyBitPattern,
+                            [P::Subpixel]: EncodableLayout,
+                        {
+                            match ImageBuffer::<P, _>::from_raw(
+                                source_size.width,
+                                source_size.height,
+                                image_bytes,
+                            ) {
+                                Some(buffer) => {
+                                    if let Err(ImageError::Unsupported(err)) = buffer.save(path) {
+                                        if let UnsupportedErrorKind::Format(hint) = err.kind() {
+                                            println!("Image format {} is not supported", hint);
+                                        }
+                                    }
+                                }
+                                None => {
+                                    println!("Failed creating image buffer for '{}'", path);
+                                }
+                            }
+                        }
+
+                        match settings.extension.as_str() {
+                            "exr" => {
+                                save_buffer::<Rgba<f32>>(
+                                    bytemuck::cast_slice(&image_bytes),
+                                    &source_size,
+                                    path.as_str(),
+                                );
+                            }
+                            _ => {
+                                save_buffer::<Rgba<u8>>(&image_bytes, &source_size, path.as_str());
+                            }
+                        }
+                    }
+
+                    info!("clip save done!");
+                    tx_frames.send(frame_list).ok();
+                }
+            }
+        });
+
+        Self {
+            count: Default::default(),
+            tx_task,
+            tx_save,
+            rx_frames,
+        }
+    }
+
     /// Blocks the main thread until all frames have been saved successfully.
     pub fn finish(&self) {
         while self.count.load(Ordering::SeqCst) > 0 {
@@ -177,7 +303,7 @@ fn save_buffer_to_disk(
     *frame_id = frame_id.wrapping_add(1);
     for (source_handle, settings, start_frame) in &export_bundles {
         if let Some(gpu_source) = sources.get(source_handle) {
-            let mut image_bytes = {
+            let image_bytes = {
                 let slice = gpu_source.buffer.slice(..);
 
                 {
@@ -196,13 +322,18 @@ fn save_buffer_to_disk(
 
             gpu_source.buffer.unmap();
 
-            let settings = settings.clone();
-            let frame_id = *frame_id - start_frame.0 + 1;
-            let bytes_per_row = gpu_source.bytes_per_row as usize;
-            let padded_bytes_per_row = gpu_source.padded_bytes_per_row as usize;
-            let source_size = gpu_source.source_size;
-            let export_threads = export_threads.clone();
+            let task = ExportTask {
+                image_bytes,
+                settings: settings.clone(),
+                frame_id: *frame_id - start_frame.0 + 1,
+                bytes_per_row: gpu_source.bytes_per_row as usize,
+                padded_bytes_per_row: gpu_source.padded_bytes_per_row as usize,
+                source_size: gpu_source.source_size,
+            };
 
+            export_threads.tx_task.send(task).ok();
+
+            /*
             export_threads.count.fetch_add(1, Ordering::SeqCst);
             std::thread::spawn(move || {
                 if bytes_per_row != padded_bytes_per_row {
@@ -265,14 +396,22 @@ fn save_buffer_to_disk(
 
                 export_threads.count.fetch_sub(1, Ordering::SeqCst);
             });
+             */
         }
     }
 }
 
 /// Plugin enabling the generation of image sequences.
-#[derive(Default)]
 pub struct ImageExportPlugin {
     pub threads: ExportThreads,
+}
+
+impl ImageExportPlugin {
+    pub fn run() -> Self {
+        Self {
+            threads: ExportThreads::run(),
+        }
+    }
 }
 
 #[derive(Debug, Hash, PartialEq, Eq, Clone, SystemSet)]
@@ -291,6 +430,7 @@ impl Plugin for ImageExportPlugin {
                 .chain()
                 .before(CameraUpdateSystem),
         )
+        .add_event::<BeginFrameExport>()
         .register_type::<ImageExportSource>()
         .init_asset::<ImageExportSource>()
         .register_asset_reflect::<ImageExportSource>()

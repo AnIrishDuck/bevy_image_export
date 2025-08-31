@@ -80,7 +80,7 @@ struct ImageCount(u32);
 
 #[test]
 fn test_basic() -> anyhow::Result<()> {
-    let export_plugin = ImageExportPlugin::default();
+    let export_plugin = ImageExportPlugin::run();
     let export_threads = export_plugin.threads.clone();
     let image_count = 5;
 
